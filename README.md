@@ -64,3 +64,7 @@ truck
 ```
 
 模型输出的category_index 0 对应person, 1对应bicycle, ...
+
+## SAM3 LoRA 文本辅助标注
+
+本分支另附独立的 [SAM3 LoRA 文本辅助标注插件](sam3_lora_plugin/README.md)。它使用独立安装方式，不改变上述原 YOLO 插件。

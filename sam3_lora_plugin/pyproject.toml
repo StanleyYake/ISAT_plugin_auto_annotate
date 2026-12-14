@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "isat-plugin-sam3-lora-battery"
+version = "0.2.2"
+description = "Candidate ISAT plugin for SAM3 LoRA text-prompt annotations"
+requires-python = ">=3.8"
+dependencies = []
+
+[project.entry-points."isat.plugins"]
+sam3_lora_battery = "isat_sam3_lora_plugin.plugin:Sam3LoraBatteryPlugin"
+
+[tool.setuptools.packages.find]
+include = ["isat_sam3_lora_plugin*"]
