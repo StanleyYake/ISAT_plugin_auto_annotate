@@ -1,6 +1,7 @@
 """ISAT dock candidate: text prompts, isolated worker and manual review."""
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -43,6 +44,13 @@ class Sam3LoraBatteryPlugin(PluginBase):
         self.records = []
         self.arrays = None
         self.request = None
+        self.active = None
+        self.pending = None
+        self.worker_key = None
+        self.output_buffer = b''
+        self.sequence = 0
+        self.auto_generation = 0
+        self.last_image = None
 
     def init_plugin(self, mainwindow):
         self.mainwindow = mainwindow
@@ -78,6 +86,10 @@ class Sam3LoraBatteryPlugin(PluginBase):
         form.addRow('自动去重', self.deduplicate)
         form.addRow('跨类别', self.cross_class)
         form.addRow('去重 IoU', self.duplicate_iou)
+        self.auto_predict = QtWidgets.QCheckBox('切换图片后自动预测')
+        self.auto_predict.setChecked(True)
+        self.auto_predict.toggled.connect(self.auto_toggled)
+        form.addRow('自动预测', self.auto_predict)
         layout.addLayout(form)
         self.table = QtWidgets.QTableWidget(len(DEFAULT_PROMPTS), 2)
         self.table.setHorizontalHeaderLabels(['标注类别', '英文提示词（可编辑）'])
@@ -106,11 +118,22 @@ class Sam3LoraBatteryPlugin(PluginBase):
         self.mainwindow.addDockWidget(QtCore.Qt.RightDockWidgetArea, self.dock)
         self.enabled = True
         self.dock.show()
+        try:
+            self.last_image = self.current_image()
+        except (ValueError, OSError, TypeError, IndexError):
+            self.last_image = None
 
     def disable_plugin(self):
         self.enabled = False
-        if self.process is not None and self.process.state() != QtCore.QProcess.NotRunning:
-            self.process.terminate()
+        self.pending = None
+        self.auto_generation += 1
+        self.stop_worker()
+        if self.arrays is not None:
+            self.arrays.close()
+            self.arrays = None
+        if self.temp is not None:
+            self.temp.cleanup()
+            self.temp = None
         self.dock.hide()
         self.mainwindow.removeDockWidget(self.dock)
         self.dock.setParent(None)
@@ -129,8 +152,11 @@ class Sam3LoraBatteryPlugin(PluginBase):
             checkbox.setChecked(False)
             del blocker
 
+    def application_shutdown_event(self):
+        self.disable_plugin()
+
     def get_plugin_author(self): return 'Local candidate'
-    def get_plugin_version(self): return '0.2.2'
+    def get_plugin_version(self): return '0.3.0'
     def get_plugin_description(self): return 'SAM3 LoRA 文本预测、自动加入画布与去重'
 
     def current_image(self):
@@ -138,8 +164,36 @@ class Sam3LoraBatteryPlugin(PluginBase):
             raise ValueError('请先打开图片')
         return Path(self.mainwindow.image_root, self.mainwindow.files_list[self.mainwindow.current_index]).resolve(strict=True)
 
-    def start_prediction(self):
-        if self.process is not None and self.process.state() != QtCore.QProcess.NotRunning:
+    def auto_toggled(self, enabled):
+        self.auto_generation += 1
+        if not enabled and self.pending is not None and self.pending['auto']:
+            self.pending = None
+        self.state.setText('自动切图预测已开启' if enabled else '自动切图预测已关闭')
+
+    def after_image_open_event(self):
+        if not self.enabled:
+            return
+        try:
+            image = self.current_image()
+        except (ValueError, OSError, TypeError, IndexError):
+            return
+        changed = image != self.last_image
+        self.last_image = image
+        if changed and self.auto_predict.isChecked() and getattr(self.mainwindow, 'load_finished', False):
+            generation = self.auto_generation
+            QtCore.QTimer.singleShot(0, lambda: self.auto_start(image, generation))
+
+    def auto_start(self, image, generation):
+        if not self.enabled or not self.auto_predict.isChecked() or generation != self.auto_generation:
+            return
+        try:
+            if self.current_image() == image:
+                self.start_prediction(auto=True)
+        except (ValueError, OSError, TypeError, IndexError):
+            return
+
+    def start_prediction(self, auto=False):
+        if not self.enabled:
             return
         try:
             image = self.current_image()
@@ -148,77 +202,172 @@ class Sam3LoraBatteryPlugin(PluginBase):
             queries = validate_mapping(rows)
             unknown = [q['category'] for q in queries if q['category'] not in self.mainwindow.category_color_dict]
             if unknown:
-                raise ValueError('请先在 ISAT 类别设置中添加: ' + ', '.join(unknown))
+                raise ValueError('请先在 ISAT 类别设置中添加或取消勾选: ' + ', '.join(unknown))
             paths = {key: str(Path(edit.text()).resolve(strict=True)) for key, edit in self.paths.items()}
             if not Path(paths['repo']).is_dir() or not all(Path(v).is_file() for k, v in paths.items() if k != 'repo'):
                 raise ValueError('请检查路径：仓库应为目录，其余路径应为文件')
-            if self.arrays is not None:
-                self.arrays.close()
-                self.arrays = None
-            if self.temp is not None:
-                self.temp.cleanup()
-            self.temp = tempfile.TemporaryDirectory(prefix='isat_sam3_lora_')
+            model_key = [paths['python'], paths['repo'], self.device.currentText()]
+            for key in ('config', 'checkpoint', 'adapter', 'sdpa_patch'):
+                st = Path(paths[key]).stat()
+                model_key.append((paths[key], st.st_size, st.st_mtime_ns))
             stat = image.stat()
-            self.request = dict(paths, image=str(image), image_stat={'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns},
-                                queries=queries, device=self.device.currentText(), confidence=self.confidence.value(),
-                                threads=4, max_per_class=200)
-            request_path = Path(self.temp.name, 'request.json')
-            request_path.write_text(json.dumps(self.request, ensure_ascii=False), encoding='utf-8')
-            self.process = QtCore.QProcess(self.dock)
+            request = dict(paths, image=str(image), image_stat={'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns},
+                           queries=queries, device=self.device.currentText(), confidence=self.confidence.value(),
+                           threads=4, max_per_class=200)
+            item = {'request': request, 'key': tuple(model_key), 'auto': bool(auto),
+                    'generation': self.auto_generation}
+            if self.active is not None:
+                self.pending = item
+                self.state.setText('正在预测；已排队最新图片，旧结果不会写入。')
+            else:
+                self.dispatch(item)
+        except Exception as exc:
+            self.state.setText('无法启动预测: ' + str(exc))
+            if not auto:
+                QtWidgets.QMessageBox.warning(self.dock, '无法启动预测', str(exc))
+
+    def dispatch(self, item):
+        if not self.enabled:
+            return
+        if self.process is not None and self.worker_key != item['key']:
+            self.stop_worker()
+        if self.temp is None:
+            self.temp = tempfile.TemporaryDirectory(prefix='isat_sam3_lora_')
+        self.sequence += 1
+        item['id'] = self.sequence
+        item['directory'] = Path(tempfile.mkdtemp(prefix='request_', dir=self.temp.name))
+        request_path = item['directory'] / 'request.json'
+        request_path.write_text(json.dumps(item['request'], ensure_ascii=False), encoding='utf-8')
+        self.active = item
+        command = {'command': 'predict', 'id': item['id'], 'request': str(request_path),
+                   'output': str(item['directory'])}
+        item['command'] = (json.dumps(command, ensure_ascii=False) + '\n').encode('utf-8')
+        if self.process is None:
+            process = QtCore.QProcess(self.dock)
+            self.process = process
+            self.worker_key = item['key']
+            self.output_buffer = b''
             env = QtCore.QProcessEnvironment.systemEnvironment()
-            if self.request['device'] == 'cpu':
+            if item['request']['device'] == 'cpu':
                 env.insert('CUDA_VISIBLE_DEVICES', '')
             env.insert('OMP_NUM_THREADS', '4')
             env.insert('MKL_NUM_THREADS', '4')
-            self.process.setProcessEnvironment(env)
-            self.process.setProcessChannelMode(QtCore.QProcess.MergedChannels)
-            self.process.readyReadStandardOutput.connect(self.read_output)
-            self.process.finished.connect(self.finished)
-            self.process.errorOccurred.connect(self.process_error)
-            self.process.setProgram(paths['python'])
-            self.process.setArguments([str(Path(__file__).with_name('worker.py')), '--request', str(request_path), '--output', self.temp.name])
-            self.run_button.setEnabled(False)
-            self.state.setText('独立推理进程正在启动；切换图片后结果不会被写入。')
-            self.process.start()
-        except Exception as exc:
-            QtWidgets.QMessageBox.warning(self.dock, '无法启动预测', str(exc))
+            process.setProcessEnvironment(env)
+            process.setProcessChannelMode(QtCore.QProcess.MergedChannels)
+            process.readyReadStandardOutput.connect(self.read_output)
+            process.finished.connect(self.worker_finished)
+            process.errorOccurred.connect(self.process_error)
+            process.started.connect(self.send_active)
+            process.setProgram(item['request']['python'])
+            process.setArguments(['-u', str(Path(__file__).with_name('worker.py')), '--serve'])
+            self.state.setText('首次加载模型中；完成后将保持加载。')
+            process.start()
+        else:
+            self.state.setText('复用已加载模型，正在预测当前图片。')
+            self.send_active()
+
+    def send_active(self):
+        if self.active is not None and self.process is not None:
+            self.process.write(self.active['command'])
 
     def read_output(self):
-        text = bytes(self.process.readAllStandardOutput()).decode('utf-8', errors='replace').strip()
-        if text:
-            self.state.setText(text[-1200:])
+        if self.process is None:
+            return
+        self.output_buffer += bytes(self.process.readAllStandardOutput())
+        while b'\n' in self.output_buffer:
+            line, self.output_buffer = self.output_buffer.split(b'\n', 1)
+            text = line.decode('utf-8', errors='replace').strip()
+            if text.startswith('@@ISAT_SAM3@@'):
+                try:
+                    self.worker_message(json.loads(text[len('@@ISAT_SAM3@@'):]))
+                except Exception as exc:
+                    self.state.setText('推理消息处理失败: ' + str(exc))
+            elif text:
+                self.state.setText(text[-1000:])
+
+    def worker_message(self, message):
+        kind = message.get('type')
+        if kind == 'loading':
+            self.state.setText('正在加载模型；后续图片会复用。')
+            return
+        if kind not in ('result', 'error') or self.active is None or message.get('id') != self.active['id']:
+            return
+        item = self.active
+        self.active = None
+        stale_auto = item['auto'] and (not self.auto_predict.isChecked() or item['generation'] != self.auto_generation)
+        try:
+            current = self.current_image() if self.enabled else None
+            stale = (not self.enabled or stale_auto or self.pending is not None or
+                     current != Path(item['request']['image']))
+            if stale:
+                self.state.setText('图片或请求已变化，旧结果已跳过。')
+            elif kind == 'error':
+                raise RuntimeError(message.get('message', '推理失败'))
+            else:
+                meta = json.loads((item['directory'] / 'result.json').read_text(encoding='utf-8'))
+                self.arrays = np.load(str(item['directory'] / 'predictions.npz'), allow_pickle=False)
+                self.records = []
+                for i, prediction in enumerate(meta['predictions']):
+                    masks, scores = self.arrays['masks_{}'.format(i)], self.arrays['scores_{}'.format(i)]
+                    if len(masks) != len(scores):
+                        raise ValueError('掩码与分数数量不一致')
+                    for mask, score in zip(masks, scores):
+                        self.records.append((prediction['category'], float(score), mask))
+                self.apply_predictions(meta)
+                self.state.setText(self.state.text() + ' 推理 {:.2f} 秒，模型保持加载。'.format(message.get('inference_seconds', 0)))
+        except Exception as exc:
+            self.state.setText('预测失败: ' + str(exc))
+            if self.enabled and not item['auto']:
+                QtWidgets.QMessageBox.warning(self.dock, '预测失败', str(exc))
+        finally:
+            if self.arrays is not None:
+                self.arrays.close()
+                self.arrays = None
+            self.records = []
+            shutil.rmtree(str(item['directory']), ignore_errors=True)
+        if self.pending is not None and self.enabled:
+            pending, self.pending = self.pending, None
+            if not pending['auto'] or (self.auto_predict.isChecked() and pending['generation'] == self.auto_generation):
+                self.dispatch(pending)
 
     def process_error(self, error):
         if self.process is not None and self.process.state() == QtCore.QProcess.NotRunning:
-            self.run_button.setEnabled(True)
-            self.state.setText('推理进程无法启动: ' + self.process.errorString())
+            self.worker_finished(-1, QtCore.QProcess.CrashExit)
 
-    def finished(self, code, status):
+    def worker_finished(self, code, status):
+        if self.process is None:
+            return
         self.read_output()
-        self.run_button.setEnabled(True)
-        if not self.enabled:
+        process, self.process = self.process, None
+        self.worker_key = None
+        process.deleteLater()
+        item, self.active = self.active, None
+        self.pending = None
+        if item is not None:
+            shutil.rmtree(str(item['directory']), ignore_errors=True)
+        if self.enabled:
+            self.state.setText('模型进程已退出（{}）；下次预测将重新加载。'.format(code))
+
+    def stop_worker(self):
+        if self.process is None:
+            self.active = None
+            self.worker_key = None
             return
-        if code != 0 or status != QtCore.QProcess.NormalExit:
-            QtWidgets.QMessageBox.warning(self.dock, '预测失败', self.state.text()[-2000:])
-            return
-        try:
-            meta = json.loads(Path(self.temp.name, 'result.json').read_text(encoding='utf-8'))
-            if self.current_image() != Path(meta['image']):
-                raise ValueError('当前图片已经切换；本次结果不应用于新图片')
-            stat = self.current_image().stat()
-            if stat.st_size != meta['image_stat']['size'] or stat.st_mtime_ns != meta['image_stat']['mtime_ns']:
-                raise ValueError('图片已变化，请重新预测')
-            self.arrays = np.load(str(Path(self.temp.name, 'predictions.npz')), allow_pickle=False)
-            self.records = []
-            for i, prediction in enumerate(meta['predictions']):
-                masks, scores = self.arrays['masks_{}'.format(i)], self.arrays['scores_{}'.format(i)]
-                if len(masks) != len(scores):
-                    raise ValueError('掩码与分数数量不一致')
-                for mask, score in zip(masks, scores):
-                    self.records.append((prediction['category'], float(score), mask))
-            self.apply_predictions(meta)
-        except Exception as exc:
-            QtWidgets.QMessageBox.warning(self.dock, '结果不可用', str(exc))
+        process, self.process = self.process, None
+        for signal in (process.readyReadStandardOutput, process.finished, process.errorOccurred, process.started):
+            try:
+                signal.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+        if process.state() != QtCore.QProcess.NotRunning:
+            process.kill()
+            process.waitForFinished(5000)
+        process.deleteLater()
+        if self.active is not None:
+            shutil.rmtree(str(self.active['directory']), ignore_errors=True)
+        self.active = None
+        self.worker_key = None
+
 
     def existing_masks(self, original_size, inference_size):
         import cv2

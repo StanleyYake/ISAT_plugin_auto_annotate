@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "isat-plugin-sam3-lora-battery"
-version = "0.2.2"
+version = "0.3.0"
 description = "Candidate ISAT plugin for SAM3 LoRA text-prompt annotations"
 requires-python = ">=3.8"
 dependencies = []
